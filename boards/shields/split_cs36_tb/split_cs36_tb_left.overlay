@@ -41,6 +41,10 @@
             ;
     };
 
+    bootloader_trigger: bootloader_trigger {
+        compatible = "zmk,cdc-acm-bootloader-trigger";
+    };
+
 };
 
 &physical_layout0 {
