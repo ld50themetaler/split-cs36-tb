@@ -137,7 +137,7 @@
         reg = <0>;
         spi-max-frequency = <2000000>;
         irq-gpios = <&gpio0 15 GPIO_ACTIVE_LOW>;
-        res-cpi = <608>;
+        res-cpi = <800>;
         poll-interval-ms = <8>;
         sleep-mode = <1>;
     };

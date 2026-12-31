@@ -50,4 +50,9 @@ int paw32xx_set_poll_interval_ms(const struct device *dev, uint16_t poll_ms);
  */
 uint16_t paw32xx_get_active_poll_interval_ms(void);
 
+/**
+ * @brief Get active applied resolution in CPI (rounded to nearest 38 CPI hardware step)
+ */
+uint16_t paw32xx_get_active_cpi(void);
+
 #endif /* ZEPHYR_INCLUDE_INPUT_PAW32XX_H_ */

@@ -80,8 +80,14 @@ LOG_MODULE_REGISTER(paw32xx, CONFIG_ZMK_LOG_LEVEL);
 #define RESET_DELAY_MS 2
 
 #define RES_STEP 38
-#define RES_MIN (16 * RES_STEP)
-#define RES_MAX (127 * RES_STEP)
+#define RES_STEP_MIN 16
+#define RES_STEP_MAX 127
+#define RES_MIN (RES_STEP_MIN * RES_STEP)
+#define RES_MAX (RES_STEP_MAX * RES_STEP)
+
+#define PAW32XX_CPI_MIN 600
+#define PAW32XX_CPI_MAX RES_MAX
+#define PAW32XX_CPI_DEFAULT 800
 
 #define PAW32XX_POLL_MS_MIN 4
 #define PAW32XX_POLL_MS_MAX 30
@@ -93,6 +99,8 @@ LOG_MODULE_REGISTER(paw32xx, CONFIG_ZMK_LOG_LEVEL);
 #define PAW32XX_SLEEP_MODE_MIN 0
 #define PAW32XX_SLEEP_MODE_MAX 2
 
+#define TB_SENSOR_DEFAULT_CPI                                                                      \
+    CLAMP(DT_INST_PROP_OR(0, res_cpi, PAW32XX_CPI_DEFAULT), PAW32XX_CPI_MIN, PAW32XX_CPI_MAX)
 #define TB_SENSOR_DEFAULT_POLL_MS                                                                  \
     CLAMP(DT_INST_PROP_OR(0, poll_interval_ms, 8), PAW32XX_POLL_MS_MIN, PAW32XX_POLL_MS_MAX)
 #define TB_SENSOR_DEFAULT_SLEEP_MODE                                                               \
@@ -113,6 +121,7 @@ struct paw32xx_data {
     const struct device *dev;
     struct k_work motion_work;
     struct k_work sleep_mode_work;
+    struct k_work cpi_work;
     struct gpio_callback motion_cb;
     struct k_timer motion_timer;
 #if defined(CONFIG_SOC_SERIES_NRF52X)
@@ -125,10 +134,22 @@ struct paw32xx_data {
 #endif
 };
 
+static atomic_t paw32xx_active_cpi = ATOMIC_INIT(PAW32XX_CPI_DEFAULT);
 static atomic_t paw32xx_active_poll_ms = ATOMIC_INIT(PAW32XX_POLL_MS_DEFAULT);
 static atomic_t paw32xx_active_sleep_mode = ATOMIC_INIT(PAW32XX_SLEEP_MODE_NORMAL);
 static atomic_t paw32xx_settings_loaded = ATOMIC_INIT(0);
 static const struct device *paw32xx_active_dev;
+
+static uint8_t paw32xx_cpi_to_steps(uint16_t req_cpi) {
+    uint32_t steps = ((uint32_t)req_cpi + (RES_STEP / 2U)) / RES_STEP;
+    return (uint8_t)CLAMP(steps, (uint32_t)RES_STEP_MIN, (uint32_t)RES_STEP_MAX);
+}
+
+uint16_t paw32xx_get_active_cpi(void) {
+    uint16_t req_cpi = (uint16_t)CLAMP((int32_t)atomic_get(&paw32xx_active_cpi), PAW32XX_CPI_MIN,
+                                       PAW32XX_CPI_MAX);
+    return (uint16_t)(paw32xx_cpi_to_steps(req_cpi) * RES_STEP);
+}
 
 uint16_t paw32xx_get_active_poll_interval_ms(void) {
     return (uint16_t)CLAMP((int32_t)atomic_get(&paw32xx_active_poll_ms), PAW32XX_POLL_MS_MIN,
@@ -288,6 +309,7 @@ static void paw32xx_spi_transaction_end(const struct device *dev) {
     paw32xx_nrf52_spim_deactivate(data);
 }
 
+#if DT_INST_NODE_HAS_PROP(0, power_gpios)
 static int paw32xx_force_cs(const struct device *dev, bool force_low) {
     const struct paw32xx_config *cfg = dev->config;
     const struct gpio_dt_spec *cs = NULL;
@@ -310,6 +332,7 @@ static int paw32xx_force_cs(const struct device *dev, bool force_low) {
 
     return 0;
 }
+#endif
 
 // Define a custom sign_extend function to avoid conflict with Zephyr's implementation
 static inline int32_t _sign_extend(uint32_t value, uint8_t index) {
@@ -490,6 +513,43 @@ static int paw32xx_apply_sleep_mode_reg(const struct device *dev, uint8_t mode) 
     return lock_ret;
 }
 
+static int paw32xx_apply_resolution_reg(const struct device *dev, uint16_t req_cpi) {
+    uint8_t val = paw32xx_cpi_to_steps(req_cpi);
+    int ret;
+
+    ret = paw32xx_write_reg(dev, PAW32XX_WRITE_PROTECT, WRITE_PROTECT_DISABLE);
+    if (ret < 0) {
+        return ret;
+    }
+
+    ret = paw32xx_write_reg(dev, PAW32XX_CPI_X, val);
+    if (ret >= 0) {
+        ret = paw32xx_write_reg(dev, PAW32XX_CPI_Y, val);
+    }
+
+    int lock_ret = paw32xx_write_reg(dev, PAW32XX_WRITE_PROTECT, WRITE_PROTECT_ENABLE);
+    if (ret < 0) {
+        return ret;
+    }
+
+    return lock_ret;
+}
+
+static void paw32xx_cpi_work_handler(struct k_work *work) {
+    struct paw32xx_data *data = CONTAINER_OF(work, struct paw32xx_data, cpi_work);
+    const struct device *dev = data->dev;
+    uint16_t req_cpi = (uint16_t)CLAMP((int32_t)atomic_get(&paw32xx_active_cpi), PAW32XX_CPI_MIN,
+                                       PAW32XX_CPI_MAX);
+    uint16_t actual_cpi = (uint16_t)(paw32xx_cpi_to_steps(req_cpi) * RES_STEP);
+
+    int ret = paw32xx_apply_resolution_reg(dev, req_cpi);
+    if (ret < 0) {
+        LOG_ERR("Failed to apply PAW3222 CPI %u (actual %u): %d", req_cpi, actual_cpi, ret);
+    } else {
+        LOG_INF("PAW3222 CPI applied: %u (actual %u)", req_cpi, actual_cpi);
+    }
+}
+
 static void paw32xx_sleep_mode_work_handler(struct k_work *work) {
     struct paw32xx_data *data = CONTAINER_OF(work, struct paw32xx_data, sleep_mode_work);
     const struct device *dev = data->dev;
@@ -567,6 +627,40 @@ static bool tb_sensor_handle_request(const zmk_custom_CallRequest *req, pb_callb
 ZMK_RPC_CUSTOM_SUBSYSTEM(tb_sensor, &tb_sensor_custom_settings_meta, tb_sensor_handle_request);
 #endif /* IS_ENABLED(CONFIG_ZMK_STUDIO_RPC) */
 
+static const struct zmk_custom_setting_value tb_sensor_cpi_option_values[] = {
+    {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 600},
+    {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 800},
+    {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 1000},
+    {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 1200},
+    {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 1600},
+};
+
+static const char *const tb_sensor_cpi_option_labels[] = {
+    "600 DPI (608)",
+    "800 DPI (798)",
+    "1000 DPI (988)",
+    "1200 DPI (1216)",
+    "1600 DPI (1596)",
+};
+
+#define TB_SENSOR_CPI_OPTIONS_CONSTRAINT                                                           \
+    {                                                                                              \
+        .type = ZMK_CUSTOM_SETTING_CONSTRAINT_OPTIONS,                                             \
+        .options = {                                                                               \
+            .values = tb_sensor_cpi_option_values,                                                 \
+            .labels = tb_sensor_cpi_option_labels,                                                 \
+            .count = ARRAY_SIZE(tb_sensor_cpi_option_values),                                      \
+        },                                                                                         \
+    }
+
+ZMK_CUSTOM_SETTING_DEFINE(tb_sensor_cpi_setting, "tb_sensor", "cpi",
+                          ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32,
+                          ZMK_CUSTOM_SETTING_VALUE_INT32(TB_SENSOR_DEFAULT_CPI),
+                          ZMK_CUSTOM_SETTING_CONFIDENTIALITY_RPC_PUBLIC,
+                          ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
+                          ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
+                          TB_SENSOR_CPI_OPTIONS_CONSTRAINT);
+
 ZMK_CUSTOM_SETTING_DEFINE(tb_sensor_poll_ms_setting, "tb_sensor", "poll_ms",
                           ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32,
                           ZMK_CUSTOM_SETTING_VALUE_INT32(TB_SENSOR_DEFAULT_POLL_MS),
@@ -582,6 +676,21 @@ ZMK_CUSTOM_SETTING_DEFINE(tb_sensor_sleep_mode_setting, "tb_sensor", "sleep_mode
                           ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
                           ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
                           TB_SENSOR_SLEEP_MODE_OPTIONS_CONSTRAINT);
+
+static void tb_sensor_sync_cpi(void) {
+    int32_t val = TB_SENSOR_DEFAULT_CPI;
+    int ret = zmk_custom_setting_get_int32(&tb_sensor_cpi_setting, &val);
+    if (ret == 0) {
+        val = CLAMP(val, PAW32XX_CPI_MIN, PAW32XX_CPI_MAX);
+        atomic_set(&paw32xx_active_cpi, val);
+        atomic_set(&paw32xx_settings_loaded, 1);
+        LOG_INF("PAW3222 cpi updated to %d (actual %u)", val, paw32xx_get_active_cpi());
+        if (paw32xx_active_dev != NULL) {
+            struct paw32xx_data *data = paw32xx_active_dev->data;
+            k_work_submit(&data->cpi_work);
+        }
+    }
+}
 
 static void tb_sensor_sync_poll_ms(void) {
     int32_t val = TB_SENSOR_DEFAULT_POLL_MS;
@@ -611,6 +720,7 @@ static void tb_sensor_sync_sleep_mode(void) {
 
 static int tb_sensor_settings_listener(const zmk_event_t *eh) {
     if (as_zmk_custom_settings_initialized(eh) != NULL) {
+        tb_sensor_sync_cpi();
         tb_sensor_sync_poll_ms();
         tb_sensor_sync_sleep_mode();
         return ZMK_EV_EVENT_BUBBLE;
@@ -618,7 +728,9 @@ static int tb_sensor_settings_listener(const zmk_event_t *eh) {
 
     const struct zmk_custom_setting_changed *ev = as_zmk_custom_setting_changed(eh);
     if (ev != NULL) {
-        if (ev->setting == &tb_sensor_poll_ms_setting) {
+        if (ev->setting == &tb_sensor_cpi_setting) {
+            tb_sensor_sync_cpi();
+        } else if (ev->setting == &tb_sensor_poll_ms_setting) {
             tb_sensor_sync_poll_ms();
         } else if (ev->setting == &tb_sensor_sleep_mode_setting) {
             tb_sensor_sync_sleep_mode();
@@ -701,37 +813,13 @@ static void paw32xx_motion_handler(const struct device *gpio_dev, struct gpio_ca
 }
 
 int paw32xx_set_resolution(const struct device *dev, uint16_t res_cpi) {
-    uint8_t val;
-    int ret;
-
-    if (!IN_RANGE(res_cpi, RES_MIN, RES_MAX)) {
+    if (!IN_RANGE(res_cpi, PAW32XX_CPI_MIN, PAW32XX_CPI_MAX)) {
         LOG_ERR("res_cpi out of range: %d", res_cpi);
         return -EINVAL;
     }
 
-    val = res_cpi / RES_STEP;
-
-    ret = paw32xx_write_reg(dev, PAW32XX_WRITE_PROTECT, WRITE_PROTECT_DISABLE);
-    if (ret < 0) {
-        return ret;
-    }
-
-    ret = paw32xx_write_reg(dev, PAW32XX_CPI_X, val);
-    if (ret < 0) {
-        return ret;
-    }
-
-    ret = paw32xx_write_reg(dev, PAW32XX_CPI_Y, val);
-    if (ret < 0) {
-        return ret;
-    }
-
-    ret = paw32xx_write_reg(dev, PAW32XX_WRITE_PROTECT, WRITE_PROTECT_ENABLE);
-    if (ret < 0) {
-        return ret;
-    }
-
-    return 0;
+    atomic_set(&paw32xx_active_cpi, res_cpi);
+    return paw32xx_apply_resolution_reg(dev, res_cpi);
 }
 
 int paw32xx_set_sleep_mode(const struct device *dev, uint8_t mode) {
@@ -799,9 +887,9 @@ static int paw32xx_configure(const struct device *dev) {
 
     k_sleep(K_MSEC(RESET_DELAY_MS));
 
-    if (cfg->res_cpi > 0) {
-        paw32xx_set_resolution(dev, cfg->res_cpi);
-    }
+    uint16_t req_cpi = (uint16_t)CLAMP((int32_t)atomic_get(&paw32xx_active_cpi), PAW32XX_CPI_MIN,
+                                       PAW32XX_CPI_MAX);
+    paw32xx_apply_resolution_reg(dev, req_cpi);
 
     uint8_t sleep_mode = (uint8_t)CLAMP((int32_t)atomic_get(&paw32xx_active_sleep_mode),
                                         PAW32XX_SLEEP_MODE_MIN, PAW32XX_SLEEP_MODE_MAX);
@@ -836,6 +924,8 @@ static int paw32xx_init(const struct device *dev) {
     data->dev = dev;
 
     if (atomic_get(&paw32xx_settings_loaded) == 0) {
+        uint16_t init_cpi = (cfg->res_cpi > 0) ? (uint16_t)cfg->res_cpi : PAW32XX_CPI_DEFAULT;
+        atomic_set(&paw32xx_active_cpi, CLAMP(init_cpi, PAW32XX_CPI_MIN, PAW32XX_CPI_MAX));
         atomic_set(&paw32xx_active_poll_ms,
                    CLAMP(cfg->poll_interval_ms, PAW32XX_POLL_MS_MIN, PAW32XX_POLL_MS_MAX));
         atomic_set(&paw32xx_active_sleep_mode,
@@ -844,6 +934,7 @@ static int paw32xx_init(const struct device *dev) {
 
     k_work_init(&data->motion_work, paw32xx_motion_work_handler);
     k_work_init(&data->sleep_mode_work, paw32xx_sleep_mode_work_handler);
+    k_work_init(&data->cpi_work, paw32xx_cpi_work_handler);
     k_timer_init(&data->motion_timer, paw32xx_motion_timer_handler, NULL);
 
 #if DT_INST_NODE_HAS_PROP(0, power_gpios)
@@ -1012,7 +1103,8 @@ static int paw32xx_pm_action(const struct device *dev, enum pm_device_action act
     (SPI_OP_MODE_MASTER | SPI_WORD_SET(8) | SPI_MODE_CPOL | SPI_MODE_CPHA | SPI_TRANSFER_MSB)
 
 #define PAW32XX_INIT(n)                                                                            \
-    BUILD_ASSERT(IN_RANGE(DT_INST_PROP_OR(n, res_cpi, RES_MIN), RES_MIN, RES_MAX),                 \
+    BUILD_ASSERT(IN_RANGE(DT_INST_PROP_OR(n, res_cpi, PAW32XX_CPI_MIN), PAW32XX_CPI_MIN,           \
+                          PAW32XX_CPI_MAX),                                                        \
                  "invalid res-cpi");                                                               \
                                                                                                    \
     static const struct paw32xx_config paw32xx_cfg_##n = {                                         \

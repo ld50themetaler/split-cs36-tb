@@ -39,6 +39,7 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #define TB_ACCEL_DEFAULT_LEVEL DT_INST_PROP_OR(0, default_level, 3)
 
 #define TB_ACCEL_REF_POLL_MS 15
+#define TB_ACCEL_REF_CPI 608
 #define TB_ACCEL_KNEE_V 8
 #define TB_ACCEL_SAT_V 18
 #define TB_ACCEL_KNEE_V10 (TB_ACCEL_KNEE_V * 10)
@@ -227,6 +228,14 @@ static int32_t tb_accel_get_poll_ms(void) {
 #endif
 }
 
+static int32_t tb_accel_get_cpi(void) {
+#if IS_ENABLED(CONFIG_PAW3222)
+    return CLAMP((int32_t)paw32xx_get_active_cpi(), 608, 4826);
+#else
+    return TB_ACCEL_REF_CPI;
+#endif
+}
+
 static int32_t tb_accel_calc_factor(int32_t v10, int32_t level, int32_t low_mode) {
     if (v10 <= 0) {
         return TB_ACCEL_MOTION_SCALE;
@@ -322,6 +331,8 @@ static int tb_accel_handle_event(const struct device *dev, struct input_event *e
 
     int32_t val = event->value;
     int32_t poll_ms = tb_accel_get_poll_ms();
+    int32_t cpi = tb_accel_get_cpi();
+    int64_t denom = (int64_t)poll_ms * (int64_t)cpi;
     if (event->code == INPUT_REL_X) {
         int32_t ax = (val < 0) ? -val : val;
         data->cur_ax = ax;
@@ -333,7 +344,9 @@ static int tb_accel_handle_event(const struct device *dev, struct input_event *e
 
         int32_t ay = (dt <= TB_ACCEL_PAIR_WINDOW_MS) ? data->last_ay : 0;
         int32_t v = MAX(ax, ay);
-        int32_t v10 = (v * TB_ACCEL_REF_POLL_MS * 10 + poll_ms / 2) / poll_ms;
+        int32_t v10 = (int32_t)(((int64_t)v * TB_ACCEL_REF_POLL_MS * TB_ACCEL_REF_CPI * 10 +
+                                 denom / 2) /
+                                denom);
 
         if ((val > 0 && data->accum_x < 0) || (val < 0 && data->accum_x > 0)) {
             data->accum_x = 0;
@@ -356,7 +369,9 @@ static int tb_accel_handle_event(const struct device *dev, struct input_event *e
         }
 
         int32_t v = MAX(ax, ay);
-        int32_t v10 = (v * TB_ACCEL_REF_POLL_MS * 10 + poll_ms / 2) / poll_ms;
+        int32_t v10 = (int32_t)(((int64_t)v * TB_ACCEL_REF_POLL_MS * TB_ACCEL_REF_CPI * 10 +
+                                 denom / 2) /
+                                denom);
 
         if ((val > 0 && data->accum_y < 0) || (val < 0 && data->accum_y > 0)) {
             data->accum_y = 0;
