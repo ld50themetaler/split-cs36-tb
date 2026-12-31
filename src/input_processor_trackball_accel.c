@@ -35,7 +35,7 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #define TB_ACCEL_IDLE_RESET_MS 100
 #define TB_ACCEL_PAIR_WINDOW_MS 30
 #define TB_ACCEL_MIN_LEVEL 0
-#define TB_ACCEL_MAX_LEVEL 5
+#define TB_ACCEL_MAX_LEVEL 7
 #define TB_ACCEL_DEFAULT_LEVEL DT_INST_PROP_OR(0, default_level, 3)
 
 #define TB_ACCEL_REF_POLL_MS 15
@@ -46,7 +46,7 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #define TB_ACCEL_SAT_V10 (TB_ACCEL_SAT_V * 10)
 
 #define TB_ACCEL_LOW_MIN 0
-#define TB_ACCEL_LOW_MAX 3
+#define TB_ACCEL_LOW_MAX 5
 #define TB_ACCEL_DEFAULT_LOW_SPEED 1
 
 struct tb_accel_preset {
@@ -56,11 +56,13 @@ struct tb_accel_preset {
 
 /* Quadratic high-speed curve presets for 608 CPI / 15ms polling (v >= 9, saturating at v = 18). */
 static const struct tb_accel_preset accel_presets[TB_ACCEL_MAX_LEVEL] = {
-    {10, 2000}, /* Lv1 Gentle (2.00x) */
-    {18, 2750}, /* Lv2 Mild   (2.75x) */
-    {25, 3500}, /* Lv3 Normal (3.50x) [Default] */
-    {35, 4500}, /* Lv4 Swift  (4.50x) */
-    {50, 6000}, /* Lv5 Ultra  (6.00x) */
+    {10, 2000},  /* Lv1 Gentle  (2.00x) */
+    {18, 2750},  /* Lv2 Mild    (2.75x) */
+    {25, 3500},  /* Lv3 Normal  (3.50x) [Default] */
+    {35, 4500},  /* Lv4 Swift   (4.50x) */
+    {50, 6000},  /* Lv5 Ultra   (6.00x) */
+    {70, 8000},  /* Lv6 Hyper   (8.00x) */
+    {90, 10000}, /* Lv7 Extreme (10.00x) */
 };
 
 /* Low-speed deceleration multipliers in 1/1000th for v = 1..7 (v == 8 is 1000 = 1.00x). */
@@ -69,6 +71,8 @@ static const int32_t low_speed_curves[TB_ACCEL_LOW_MAX + 1][TB_ACCEL_KNEE_V - 1]
     /* 1: Fine (0.25x)      */ { 250,  250,  350,  450,  600,  750,  900},
     /* 2: Gentle (0.45x)    */ { 450,  500,  600,  700,  800,  880,  950},
     /* 3: Ultra Fine (0.18x)*/ { 180,  200,  280,  380,  500,  650,  820},
+    /* 4: Deep Fine (0.12x) */ { 120,  140,  180,  250,  350,  500,  720},
+    /* 5: Precision (0.08x) */ {  80,  100,  140,  200,  280,  420,  650},
 };
 
 struct tb_accel_config {
@@ -97,6 +101,8 @@ static const struct zmk_custom_setting_value tb_accel_level_option_values[] = {
     {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 3},
     {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 4},
     {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 5},
+    {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 6},
+    {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 7},
 };
 
 static const char *const tb_accel_level_option_labels[] = {
@@ -106,6 +112,8 @@ static const char *const tb_accel_level_option_labels[] = {
     "Normal (3.5x)",
     "Swift (4.5x)",
     "Ultra (6.0x)",
+    "Hyper (8.0x)",
+    "Extreme (10.0x)",
 };
 
 #define TB_ACCEL_LEVEL_OPTIONS_CONSTRAINT                                                          \
@@ -149,6 +157,8 @@ static const struct zmk_custom_setting_value tb_accel_low_speed_option_values[] 
     {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 1},
     {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 2},
     {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 3},
+    {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 4},
+    {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, .int32_value = 5},
 };
 
 static const char *const tb_accel_low_speed_option_labels[] = {
@@ -156,6 +166,8 @@ static const char *const tb_accel_low_speed_option_labels[] = {
     "Fine (0.25x)",
     "Gentle (0.45x)",
     "Ultra Fine (0.18x)",
+    "Deep Fine (0.12x)",
+    "Precision (0.08x)",
 };
 
 #define TB_ACCEL_LOW_SPEED_OPTIONS_CONSTRAINT                                                      \
@@ -355,7 +367,7 @@ static int tb_accel_handle_event(const struct device *dev, struct input_event *e
         data->accum_x += val * tb_accel_calc_factor(v10, level, low_mode);
         int32_t out = data->accum_x / TB_ACCEL_MOTION_SCALE;
         data->accum_x -= out * TB_ACCEL_MOTION_SCALE;
-        event->value = (int16_t)CLAMP(out, -127, 127);
+        event->value = (int16_t)CLAMP(out, -32767, 32767);
         data->last_move_ms = now;
     } else {
         int32_t ay = (val < 0) ? -val : val;
@@ -380,7 +392,7 @@ static int tb_accel_handle_event(const struct device *dev, struct input_event *e
         data->accum_y += val * tb_accel_calc_factor(v10, level, low_mode);
         int32_t out = data->accum_y / TB_ACCEL_MOTION_SCALE;
         data->accum_y -= out * TB_ACCEL_MOTION_SCALE;
-        event->value = (int16_t)CLAMP(out, -127, 127);
+        event->value = (int16_t)CLAMP(out, -32767, 32767);
         data->last_move_ms = now;
     }
 
