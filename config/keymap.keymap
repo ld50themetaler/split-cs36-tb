@@ -52,18 +52,18 @@
     runtime_combo_defaults {
         compatible = "cormoran,runtime-combo-defaults";
 
-        combo_left_click {
+        combo_right_click {
             slot = <0>;
             key-positions = <21 22>;
-            bindings = <&mkp LCLK>;
-            display-name = "左クリック";
-        };
-
-        combo_right_click {
-            slot = <1>;
-            key-positions = <22 23>;
             bindings = <&mkp RCLK>;
             display-name = "右クリック";
+        };
+
+        combo_left_click {
+            slot = <1>;
+            key-positions = <22 23>;
+            bindings = <&mkp LCLK>;
+            display-name = "左クリック";
         };
 
         combo_middle_click {
